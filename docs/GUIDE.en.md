@@ -66,6 +66,22 @@ Edit `~/.dsh/profiles/web/cordis.patch.yml` and append (or merge into the existi
 
 Restart `dsh web`; the permission dropdown then offers "Auto Approval (Flash)".
 
+> ⚠️ `approval` must be `ask`. On DSH 0.1+, `approval: never` rejects the request **before** `approval/request` is dispatched, so no gate plugin — including this one — ever sees it, and the preset appears to do nothing. The one-click setup in Settings writes `ask`.
+
+## 🧩 Version compatibility (DSH 0.1+ / 0.2.x)
+
+Since v0.6.0 the plugin supports both DSH 0.0.x and 0.1+ (including 0.2.x). Three breaking changes introduced in 0.1 are adapted:
+
+| Capability | DSH 0.0.x | DSH ≥ 0.1 (incl. 0.2.x) |
+|------------|-----------|--------------------------|
+| Read the session permission preset | `permissionPresets.current(events)` | `permissionPresets.current(session)` |
+| Read session events | `session.events` | `session.snapshotEvents()` |
+| Read the session working directory | `session.cwd` | `session.header.cwd` |
+
+Up to v0.5.2 the plugin passed `session.events` to `current()`: on 0.1+ `current()` only accepts a `Session`, the thrown `TypeError` was swallowed by `catch` and every request fell through to `next()` — so the gate **never approved anything**. That is the root cause of "broken on 0.2+". It now calls the new signature first and falls back to the legacy one.
+
+Regression test: `npm test` (`test/gate.smoke.mjs` drives the `approval/request` waterfall through a minimal ctx stub, covering preset detection, allowlist approval, Flash `SAFE`, hard-category escalation, DENY, Flash-failure fail-safe, the legacy-signature fallback and one-click preset setup).
+
 ## Configuration (optional)
 
 Data files live under `$DSH_HOME/auto-approve/` (default `~/.dsh/auto-approve/`):

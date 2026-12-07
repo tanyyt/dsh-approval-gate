@@ -29,6 +29,17 @@
  *   $DSH_HOME/auto-approve/allowlist.json  配置（denyKeywords/allowRules/denyRules/hardCategories/…）
  *   $DSH_HOME/auto-approve/learning.json   学习状态（跨会话持久化）
  *   $DSH_HOME/auto-approve/audit.log       审计（追加式）
+ *
+ * DSH 版本兼容（0.0.x → 0.1+ 的破坏性变更，本插件 v0.6.0 起同时兼容两代）：
+ *   - `permissionPresets.current()`：0.0.x 收事件数组，0.1+ 收 Session 对象
+ *   - `session.events`：0.1+ 移除，改用 `session.snapshotEvents()`
+ *   - `session.cwd`：恒无此字段，工作目录在 `session.header.cwd`
+ *   旧代码把 `session.events` 传给 `current()`，0.1+ 抛错被 catch 吞掉后一律 `next()`，
+ *   表现为「门禁从不放行」——即 0.2 以上失效的根因。
+ *
+ * 前置条件（DSH >= 0.1）：会话 approval 策略必须是 `ask`。策略为 `never` 时
+ * ApprovalService 会在派发 waterfall 之前直接返回 `rejected`，任何门禁插件都收不到请求。
+ * 因此 auto-approve 预设固定 `approval: ask`，不要改成 never。
  */
 import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -285,12 +296,75 @@ function extractFiles(text) {
 }
 
 /**
+ * 读取会话事件列表，兼容 DSH 各版本：
+ *   - DSH 0.0.x：`session.events`（数组 getter，0.1 起被移除）
+ *   - DSH >= 0.1：`session.snapshotEvents()`（同步快照；`ownEvents()` 只含本会话自有事件）
+ * 取不到时返回 []（B 层降级到 justification 提取，不抛错）。
+ * @param {object|undefined|null} session 会话对象
+ * @returns {readonly Array} 事件数组（可能是空数组）
+ */
+function sessionEvents(session) {
+  if (!session || typeof session !== 'object') return []
+  if (typeof session.snapshotEvents === 'function') {
+    try {
+      const events = session.snapshotEvents()
+      if (Array.isArray(events)) return events
+    } catch { /* 继续尝试旧形状 */ }
+  }
+  const legacy = session.events
+  if (Array.isArray(legacy)) return legacy
+  if (typeof legacy === 'function') {
+    try {
+      const events = legacy.call(session)
+      if (Array.isArray(events)) return events
+    } catch { /* 无可用形状 */ }
+  }
+  return []
+}
+
+/**
+ * 读取会话工作目录，兼容 DSH 各版本：0.0.x 的 `session.cwd`、0.1+ 的 `session.header.cwd`。
+ * @param {object|undefined|null} session 会话对象
+ * @returns {string} 绝对路径，取不到返回 ''（调用方回退 process.cwd()）
+ */
+function sessionCwd(session) {
+  if (!session || typeof session !== 'object') return ''
+  if (typeof session.cwd === 'string' && session.cwd) return session.cwd
+  const header = session.header
+  if (header && typeof header.cwd === 'string') return header.cwd
+  return ''
+}
+
+/**
+ * 解析会话当前的权限预设名，兼容 DSH 各版本的 `permissionPresets.current()`：
+ *   - DSH 0.0.x：`current(events: readonly SessionEvent[])`
+ *   - DSH >= 0.1：`current(session: Session)`（0.0.x 的事件数组重载已被移除）
+ * 解析失败返回 ''（调用方据此判定「非自动审批预设」并交给下游，fail-safe）。
+ * @param {object} permissionPresets permissionPresets 服务
+ * @param {object} session 会话对象
+ * @returns {string} 预设名（可能为 'custom' / ''）
+ */
+function resolvePresetName(permissionPresets, session) {
+  if (!permissionPresets || typeof permissionPresets.current !== 'function') return ''
+  // 0.1+ 首选 Session；0.0.x 会抛错，落到事件数组重载
+  try {
+    const name = permissionPresets.current(session)
+    if (name !== undefined && name !== null) return String(name)
+  } catch { /* 尝试旧签名 */ }
+  try {
+    const name = permissionPresets.current(sessionEvents(session))
+    if (name !== undefined && name !== null) return String(name)
+  } catch { /* 两代签名都不可用 */ }
+  return ''
+}
+
+/**
  * 从 approval/request 的 callId 回溯会话日志中的 tool/call 事件，取结构化参数里的真实路径。
  * B 层：edit/write/select 等带 file_path 字段的工具 → 解析 arguments JSON 拿确凿路径；
  * bash/exec 等带 command 字段的工具 → 从命令文本提取路径。
  * 未命中（无 callId / 事件缺失 / 参数解析失败）返回 null，调用方回退 justification 提取（C 层兜底）。
  * @param {string|null|undefined} callId approval 请求关联的工具调用 ID
- * @param {Array} events 会话事件列表（session.events）
+ * @param {Array} events 会话事件列表（由 sessionEvents() 兼容读取）
  * @returns {string[]|null} 结构化路径数组（未命中返回 null）
  */
 function resolveToolCallFiles(callId, events) {
@@ -789,7 +863,12 @@ function extractOperationFingerprint(text) {
 
 export default {
   name: NAME,
-  inject: ['llm', 'approval', 'permissionPresets', 'agentDefaultModel', 'timer', 'webServer'],
+  // 必需服务：审批瀑布（approval）、权限预设（permissionPresets）、Flash 模型（llm）、定时器（timer）。
+  // agentDefaultModel / webServer 只按需取用（ctx.get / 存在性判断），不写进 inject：
+  // 一旦写进 inject，缺任一服务的 profile（如 headless 没有 webServer）会让整个插件不激活，
+  // 门禁静默失效。DSH >= 0.1 起审批请求只在会话 approval 策略为 `ask` 时才会派发到 waterfall，
+  // 因此 auto-approve 预设必须保持 `approval: ask`（见 AUTO_APPROVE_PRESET_YAML）。
+  inject: ['llm', 'approval', 'permissionPresets', 'timer'],
   apply(ctx) {
     const llm = ctx.llm
     const permissionPresets = ctx.permissionPresets
@@ -1285,11 +1364,11 @@ export default {
         reloadConfig()
         const session = req.agent && req.agent.session
         if (!session) return next()
-        let preset
+        let preset = ''
         try {
-          preset = permissionPresets.current(session.events)
+          preset = resolvePresetName(permissionPresets, session)
         } catch (error) {
-          console.error(`[${NAME}] permissionPresets.current failed`, error)
+          console.error(`[${NAME}] 读取权限预设失败`, error)
           return next()
         }
         if (preset !== PRESET_NAME) return next()
@@ -1299,12 +1378,12 @@ export default {
         const reason = String(req.reason || '')
         const { mode, justification } = parseReason(reason)
         const sessionId = typeof session.id === 'string' ? session.id : ''
-        // 会话工作目录：相对路径快照解析的基准（DSH SessionHeader.cwd）
-        const sessionCwd = (typeof session.cwd === 'string' && session.cwd) ? session.cwd : ''
+        // 会话工作目录：相对路径快照解析的基准（0.0.x: session.cwd / 0.1+: session.header.cwd）
+        const sessionCwdPath = sessionCwd(session)
         // B 层：callId 回溯 tool/call 事件取结构化真实路径（edit/write 的 file_path / bash 的 command）
         // C 层兜底：未命中时 recordApprovalEvent 内部回退 extractFiles(justification)
-        const toolFiles = resolveToolCallFiles(req.callId, session.events)
-        const filesOpt = toolFiles ? { files: toolFiles, baseDir: sessionCwd } : { baseDir: sessionCwd }
+        const toolFiles = resolveToolCallFiles(req.callId, sessionEvents(session))
+        const filesOpt = toolFiles ? { files: toolFiles, baseDir: sessionCwdPath } : { baseDir: sessionCwdPath }
 
         // 转人工统一处理：记录 pending → 交下游（web answerer）→ 记录终态事件（关闭提示条）
         const forwardToHuman = async (sid, tName, tMode, rsn, jst, cat, why) => {

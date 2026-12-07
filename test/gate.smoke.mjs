@@ -1,0 +1,329 @@
+/**
+ * dsh-approval-gate 冒烟测试（无外部依赖，node test/gate.smoke.mjs）
+ *
+ * 用最小 ctx 桩把插件挂起来，直接触发 `approval/request` 瀑布监听器，
+ * 校验 DSH >= 0.1 的会话 / 权限预设 API（`permissionPresets.current(session)`、
+ * `session.snapshotEvents()`、`session.header.cwd`）下门禁是否真的放行/转人工。
+ *
+ * 这些断言正是 DSH 0.0.x -> 0.1+ 迁移中失效的部分：旧代码把 `session.events`
+ * 传给 `current()`，0.1+ 的 `current()` 只接受 Session，抛错后被 `catch` 吞掉
+ * 并一律 `next()`，于是门禁从不放行。
+ */
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import assert from 'node:assert/strict'
+
+const DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-approval-gate-test-'))
+process.env.DSH_HOME = DSH_HOME
+
+// 模拟真实 profile 的 cordis.patch.yml（DSH 0.2 的预设表形状），初始不含 auto-approve
+import { mkdirSync } from 'node:fs'
+mkdirSync(join(DSH_HOME, 'profiles', 'web'), { recursive: true })
+const PROFILE_PATCH = join(DSH_HOME, 'profiles', 'web', 'cordis.patch.yml')
+writeFileSync(
+  PROFILE_PATCH,
+  [
+    '- id: permission',
+    "  name: '@deepseek-ai/dsh-permission-presets'",
+    '  config:',
+    '    presets:',
+    '      read-only:',
+    '        sandbox: read-only',
+    '        approval: ask',
+    '      workspace-write:',
+    '        sandbox: workspace-write',
+    '        approval: ask',
+    '    defaultPreset: workspace-write',
+    '',
+  ].join('\n'),
+  'utf8',
+)
+
+const { default: plugin } = await import('../src/index.mjs')
+
+/** DSH >= 0.1 的 Session 形状：id / header.cwd / snapshotEvents()，没有 .events 也没有 .cwd */
+class FakeSession {
+  constructor(id, cwd, events, preset) {
+    this.id = id
+    this.header = { cwd }
+    this._events = events
+    this._preset = preset
+  }
+  snapshotEvents() {
+    return this._events
+  }
+  ownEvents() {
+    return this._events
+  }
+}
+
+function makeCtx({ session, flashReply = 'SAFE', legacyPresets = false, webServer = null }) {
+  const listeners = new Map()
+  const services = {
+    // 0.1+：current(session) 收 Session；0.0.x：current(events) 收事件数组
+    permissionPresets: {
+      current(arg) {
+        if (legacyPresets) {
+          if (!Array.isArray(arg)) throw new TypeError('legacy presets: expected event array')
+          return session._preset
+        }
+        if (!(arg instanceof FakeSession)) throw new TypeError('permission: presets are not ready; unknown session')
+        return session._preset
+      },
+    },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'test-provider', model: 'test-flash' }) },
+    llm: {
+      async *stream() {
+        yield { type: 'text-delta', index: 0, text: flashReply }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+    timer: {},
+  }
+  const ctx = {
+    services,
+    on(name, fn, opts) {
+      listeners.set(name, { fn, opts })
+    },
+    effect(fn) {
+      const dispose = fn()
+      return dispose
+    },
+    get(name) {
+      return services[name]
+    },
+    timeout(ms) {
+      return new Promise((resolve) => setTimeout(() => resolve('timeout'), ms))
+    },
+    logger: { warn() {}, info() {}, error() {} },
+  }
+  // 真实 cordis 里注入的服务直接挂在 context 上（ctx.llm / ctx.permissionPresets …），
+  // 这里用 getter 镜像 services，保持与生产一致的读取路径。
+  for (const key of Object.keys(services)) {
+    Object.defineProperty(ctx, key, { get: () => services[key], configurable: true })
+  }
+  Object.defineProperty(ctx, 'webServer', { get: () => webServer, configurable: true })
+  return { ctx, listeners }
+}
+
+function readEvents() {
+  const p = join(DSH_HOME, 'auto-approve', 'events.jsonl')
+  if (!existsSync(p)) return []
+  return readFileSync(p, 'utf8')
+    .split('\n')
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l))
+}
+
+/** 最小 webServer 桩：只负责收集 route handler */
+function fakeWebServer() {
+  const routes = new Map()
+  return {
+    routes,
+    register(route) {
+      routes.set(route.path, route.handler)
+      return () => routes.delete(route.path)
+    },
+  }
+}
+
+/** 最小 res 桩：记录状态码与响应体 */
+function makeRes() {
+  const res = {
+    status: 0,
+    body: '',
+    writeHead(code) {
+      res.status = code
+      return res
+    },
+    end(body) {
+      res.body = body == null ? '' : String(body)
+      return res
+    },
+  }
+  return res
+}
+
+const results = []
+async function test(name, fn) {
+  try {
+    await fn()
+    results.push({ name, ok: true })
+    console.log(`  ✓ ${name}`)
+  } catch (error) {
+    results.push({ name, ok: false, error })
+    console.log(`  ✗ ${name}\n    ${error && error.message}`)
+  }
+}
+
+const cwd = process.cwd()
+const toolCall = {
+  type: 'tool/call',
+  data: { callId: 'call-1', name: 'edit', arguments: JSON.stringify({ file_path: join(cwd, 'demo.txt') }) },
+}
+const targetFile = join(cwd, 'demo.txt')
+writeFileSync(targetFile, 'before line\n', 'utf8')
+
+/** 触发一次审批；next 默认模拟「没有其他 answerer」→ unavailable */
+async function fire(handler, { reason, toolName = 'pwsh', callId = 'call-1', next = async () => 'unavailable', signal } = {}) {
+  const req = { agent: { session: currentSession }, toolName, reason, callId, signal }
+  return handler(req, next)
+}
+
+let currentSession = null
+
+console.log(`\nDSH_HOME=${DSH_HOME}\n`)
+
+console.log('[1] DSH >= 0.1：permissionPresets.current(session)')
+await test('自动审批预设被识别，白名单 workspace-write 自动放行', async () => {
+  currentSession = new FakeSession('s-1', cwd, [toolCall], 'auto-approve')
+  const { ctx, listeners } = makeCtx({ session: currentSession })
+  plugin.apply(ctx)
+  const handler = listeners.get('approval/request')
+  assert.ok(handler, 'approval/request 监听器未注册')
+  const outcome = await fire(handler.fn, { reason: 'escalate sandbox to workspace-write: 写入工作区文件 demo.txt' })
+  assert.equal(outcome, 'allowed-once', '门禁未自动放行（DSH 0.1+ 的 preset API 未被正确调用）')
+  const ev = readEvents().at(-1)
+  assert.equal(ev.kind, 'auto')
+  assert.equal(ev.verdict, 'rule')
+  assert.ok(ev.files.includes(targetFile), 'callId 回溯未取到结构化 file_path')
+})
+
+await test('非 auto-approve 预设一律交给下游', async () => {
+  currentSession = new FakeSession('s-2', cwd, [], 'workspace-write')
+  const { ctx, listeners } = makeCtx({ session: currentSession })
+  plugin.apply(ctx)
+  let nextCalls = 0
+  const outcome = await fire(listeners.get('approval/request').fn, {
+    reason: 'escalate sandbox to workspace-write: x',
+    next: async () => {
+      nextCalls++
+      return 'unavailable'
+    },
+  })
+  assert.equal(outcome, 'unavailable')
+  assert.equal(nextCalls, 1)
+})
+
+console.log('\n[2] flash 判定路径')
+await test('flash 判 SAFE → 自动放行', async () => {
+  currentSession = new FakeSession('s-3', cwd, [], 'auto-approve')
+  const { ctx, listeners } = makeCtx({ session: currentSession, flashReply: 'SAFE' })
+  plugin.apply(ctx)
+  const outcome = await fire(listeners.get('approval/request').fn, {
+    reason: 'escalate sandbox to danger-full-access: 读取个人目录下的项目配置',
+  })
+  assert.equal(outcome, 'allowed-once')
+  assert.equal(readEvents().at(-1).verdict, 'flash-safe')
+})
+
+await test('硬风险类别转人工（不自动放行）', async () => {
+  currentSession = new FakeSession('s-4', cwd, [], 'auto-approve')
+  const { ctx, listeners } = makeCtx({ session: currentSession, flashReply: 'RISKY:deletion' })
+  plugin.apply(ctx)
+  const outcome = await fire(listeners.get('approval/request').fn, {
+    reason: 'escalate sandbox to danger-full-access: 清理构建产物',
+  })
+  assert.equal(outcome, 'unavailable')
+  const ev = readEvents().at(-1)
+  assert.equal(ev.kind, 'manual-pending')
+  assert.equal(ev.path, 'hard-category')
+})
+
+await test('DENY 危险词转人工', async () => {
+  currentSession = new FakeSession('s-5', cwd, [], 'auto-approve')
+  const { ctx, listeners } = makeCtx({ session: currentSession })
+  plugin.apply(ctx)
+  const outcome = await fire(listeners.get('approval/request').fn, {
+    reason: 'escalate sandbox to danger-full-access: rm -rf 整个目录',
+  })
+  assert.equal(outcome, 'unavailable')
+  assert.equal(readEvents().at(-1).path, 'deny')
+})
+
+console.log('\n[3] flash 失败 fail-safe')
+await test('flash 抛错 ×2 → 转人工（绝不自动放行）', async () => {
+  currentSession = new FakeSession('s-6', cwd, [], 'auto-approve')
+  const { ctx, listeners } = makeCtx({ session: currentSession })
+  ctx.services.llm = {
+    async *stream() {
+      throw new Error('boom')
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  ctx.services.agentDefaultModel = undefined
+  plugin.apply(ctx)
+  const outcome = await fire(listeners.get('approval/request').fn, {
+    reason: 'escalate sandbox to danger-full-access: 未知操作',
+  })
+  assert.equal(outcome, 'unavailable')
+})
+
+console.log('\n[4] 向后兼容 DSH 0.0.x')
+await test('legacy current(events) 仍可用', async () => {
+  currentSession = new FakeSession('s-7', cwd, [toolCall], 'auto-approve')
+  const { ctx, listeners } = makeCtx({ session: currentSession, legacyPresets: true })
+  plugin.apply(ctx)
+  const outcome = await fire(listeners.get('approval/request').fn, {
+    reason: 'escalate sandbox to workspace-write: 写入工作区文件 demo.txt',
+  })
+  assert.equal(outcome, 'allowed-once')
+})
+
+console.log('\n[5] 一键初始化权限预设（DSH 0.2 预设表格式）')
+await test('写入 auto-approve 预设且缩进落在 presets 表内', async () => {
+  currentSession = new FakeSession('s-8', cwd, [], 'auto-approve')
+  const ws = fakeWebServer()
+  const { ctx } = makeCtx({ session: currentSession, webServer: ws })
+  plugin.apply(ctx)
+
+  const before = makeRes()
+  await ws.routes.get('/api/auto-approve/setup')({ method: 'GET', url: '/api/auto-approve/setup' }, before)
+  assert.equal(JSON.parse(before.body).configured, false, '初始态不应被判定为已配置')
+
+  const res = makeRes()
+  await ws.routes.get('/api/auto-approve/setup')({ method: 'POST', url: '/api/auto-approve/setup' }, res)
+  const body = JSON.parse(res.body)
+  assert.equal(body.ok, true)
+  assert.equal(body.status, 'added-preset')
+
+  const yml = readFileSync(PROFILE_PATCH, 'utf8')
+  assert.match(yml, /^ {6}auto-approve:$/m, 'auto-approve 未落在 presets 表内')
+  assert.match(yml, /^ {8}sandbox: workspace-write$/m)
+  assert.match(yml, /^ {8}approval: ask$/m, 'auto-approve 必须 approval: ask，否则 DSH 不派发审批请求')
+  assert.match(yml, /^ {4}defaultPreset: workspace-write$/m, '插入破坏了 defaultPreset 缩进')
+
+  // 幂等：第二次不应重复插入
+  const again = makeRes()
+  await ws.routes.get('/api/auto-approve/setup')({ method: 'POST', url: '/api/auto-approve/setup' }, again)
+  assert.equal(JSON.parse(again.body).status, 'already')
+  assert.equal((readFileSync(PROFILE_PATCH, 'utf8').match(/auto-approve:/g) || []).length, 1)
+})
+
+await test('无 permission 条目时追加完整预设块', async () => {
+  currentSession = new FakeSession('s-9', cwd, [], 'auto-approve')
+  const ws = fakeWebServer()
+  const { ctx } = makeCtx({ session: currentSession, webServer: ws })
+  plugin.apply(ctx)
+
+  writeFileSync(PROFILE_PATCH, '# 只有注释，没有 permission 条目\n', 'utf8')
+  const res = makeRes()
+  await ws.routes.get('/api/auto-approve/setup')({ method: 'POST', url: '/api/auto-approve/setup' }, res)
+  assert.equal(JSON.parse(res.body).status, 'added-entry')
+
+  const yml = readFileSync(PROFILE_PATCH, 'utf8')
+  assert.match(yml, /^- id: permission$/m)
+  assert.match(yml, /^ {6}auto-approve:$/m)
+  assert.match(yml, /^ {8}approval: ask$/m)
+  for (const preset of ['read-only', 'workspace-write', 'danger-full-access', 'auto-approve']) {
+    assert.match(yml, new RegExp('^ {6}' + preset + ':$', 'm'), `缺少预设 ${preset}`)
+  }
+})
+
+const failed = results.filter((r) => !r.ok)
+rmSync(targetFile, { force: true })
+rmSync(DSH_HOME, { recursive: true, force: true })
+
+console.log(`\n${results.length - failed.length}/${results.length} passed`)
+if (failed.length > 0) process.exit(1)

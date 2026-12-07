@@ -17,6 +17,12 @@ Flash 模型预判每次沙箱越界：常规操作自动放行，硬风险操�
 - 📄 **文件改动对比与撤销**（v0.5.0+）：审批涉及的文件可点击查看 **unified diff**——变动行带上下 5 行上下文、多处修改按 hunk 分区并以「N unmodified lines」分隔条折叠、绿加红删灰上下文、双行号；一键「撤销此改动」投递指令让 AI 按快照恢复文件
 - 🗂️ **会话级快照管理**（v0.5.0+）：快照按事件归属会话，审批视图按当前会话统计；清理支持「仅清本会话」与「清空全部」两档，避免误删其他会话未查看的 diff 记录
 
+## 🧩 兼容性
+
+- **DSH ≥ 0.1（含 0.2.x）**：已适配 0.1 起生效的三处破坏性变更 —— `permissionPresets.current(session)`（原收事件数组）、`session.snapshotEvents()`（原 `session.events`）、`session.header.cwd`（原 `session.cwd`）。v0.6.0 修复「0.2 以上门禁从不放行」：旧代码把 `session.events` 传给 `current()`，0.1+ 抛错被吞掉后一律 `next()`，导致永不自动放行。
+- **DSH 0.0.x**：保留旧 API 回退，仍可运行。
+- **前提**：`auto-approve` 预设必须是 `approval: ask`。DSH 在 `approval: never` 时会直接判定拒绝且**不派发** `approval/request`，任何门禁插件都不会被调用（插件的一键初始化写的就是 `ask`，不要改成 `never`）。
+
 ## 📸 界面速览
 
 ### ① 审批视图

@@ -17,6 +17,12 @@ A Flash model pre-judges every sandbox escalation: routine operations auto-appro
 - 🔧 **Hot-reloadable config**: `allowlist.json` edits take effect immediately, no restart
 - ✅ **Human review UI**: a green notice appears above the composer on auto-approval; the "Approval" view (right of Trajectory) shows the current session's full auto-approval timeline
 
+## 🧩 Compatibility
+
+- **DSH ≥ 0.1 (including 0.2.x)**: adapted to the three breaking changes effective since 0.1 — `permissionPresets.current(session)` (previously took an event array), `session.snapshotEvents()` (previously `session.events`) and `session.header.cwd` (previously `session.cwd`). v0.6.0 fixes "the gate never auto-approves on 0.2+": the old code passed `session.events` to `current()`, 0.1+ threw, the error was swallowed and every request fell through to `next()`.
+- **DSH 0.0.x**: keeps the legacy API fallback and still runs.
+- **Requirement**: the `auto-approve` preset must use `approval: ask`. With `approval: never`, DSH rejects the request without dispatching `approval/request`, so no gate plugin is ever called (the built-in one-click setup writes `ask` — do not change it to `never`).
+
 ## 📸 Interface Overview
 
 ### ① Approval View

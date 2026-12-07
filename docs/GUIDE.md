@@ -66,6 +66,22 @@ dsh plugin --profile web add "github:moon09300731/dsh-approval-gate#main"
 
 重启 `dsh web` 后，权限下拉菜单会出现「自动审批（Flash）」选项。
 
+> ⚠️ `approval` 必须是 `ask`。DSH 0.1+ 在 `approval: never` 时会在派发 `approval/request` 之前直接返回 `rejected`，此时任何门禁插件（含本插件）都收不到审批请求，表现为「选了预设也不放行」。设置页的一键初始化写入的就是 `ask`。
+
+## 🧩 版本兼容（DSH 0.1+ / 0.2.x）
+
+v0.6.0 起同时兼容 DSH 0.0.x 与 0.1+（含 0.2.x）。0.1 引入的三处破坏性变更已适配：
+
+| 能力 | DSH 0.0.x | DSH ≥ 0.1（含 0.2.x） |
+|------|-----------|----------------------|
+| 读会话权限预设 | `permissionPresets.current(events)` | `permissionPresets.current(session)` |
+| 读会话事件 | `session.events` | `session.snapshotEvents()` |
+| 读会话工作目录 | `session.cwd` | `session.header.cwd` |
+
+v0.5.2 及以前把 `session.events` 传给 `current()`：0.1+ 的 `current()` 只接受 Session 对象，抛出的 `TypeError` 被 `catch` 吞掉后一律 `next()`，于是**门禁从不放行**——这就是「0.2 以上失效」的根因。现在改为先按新签名调用、失败再回退旧签名。
+
+回归测试：`npm test`（`test/gate.smoke.mjs` 用最小 ctx 桩直接触发 `approval/request` 瀑布，覆盖预设识别、白名单放行、Flash SAFE、硬类别转人工、DENY、Flash 失败 fail-safe、旧签名回退与预设一键初始化）。
+
 ## 配置（可选）
 
 数据文件统一放在 `$DSH_HOME/auto-approve/`（默认 `~/.dsh/auto-approve/`）：
