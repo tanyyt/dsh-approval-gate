@@ -428,11 +428,32 @@ await test('webServer 后到（激活顺序）时路由仍会补注册', async (
   }
 })
 
+
+await test('flash 调用不传 reasoningEffort（否则部分 provider 直接拒绝）', async () => {
+  currentSession = new FakeSession('s-13', cwd, [], 'auto-approve')
+  const seen = []
+  const { ctx, listeners } = makeCtx({ session: currentSession })
+  const original = ctx.services.llm
+  ctx.services.llm = {
+    stream(options) {
+      seen.push(options)
+      return original.stream(options)
+    },
+  }
+  plugin.apply(ctx)
+  const outcome = await fire(listeners.get('approval/request').fn, {
+    reason: 'escalate sandbox to danger-full-access: 读取个人目录下的项目配置',
+  })
+  assert.equal(outcome, 'allowed-once')
+  assert.equal(seen.length, 1, '应恰好调用一次 flash')
+  assert.ok(!('reasoningEffort' in seen[0]), `不应传 reasoningEffort，实际: ${JSON.stringify(seen[0].reasoningEffort)}`)
+})
 const failed = results.filter((r) => !r.ok)
 rmSync(targetFile, { force: true })
 rmSync(DSH_HOME, { recursive: true, force: true })
 
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) process.exit(1)
+
 
 

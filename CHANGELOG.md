@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.6.4 — 2026-12-07
+
+### 修复：Flash 判定每次都失败，全部门禁请求都被迫转人工
+
+线上审计日志（v0.6.3 新增的失败原因字段终于把它照出来了）：
+
+```
+FAILED pwsh mode=danger-full-access → 人工
+  | flash(pero/deepseek-flash) flash 调用失败:
+    provider "pero" model "deepseek-flash" does not support reasoning effort "off"
+    ; 重试异常: … does not support reasoning effort "off"
+```
+
+- **根因**：`callFlash` 硬编码了 `reasoningEffort: 'off'`。不是所有 provider/模型适配器都接受显式档位——`pero/deepseek-flash` 直接抛 `does not support reasoning effort "off"`，两次重试都失败，于是**每一次**审批都走 `flash-failed` → fail-safe 转人工，自动放行从未生效。
+- **修复**：不再传 `reasoningEffort`（`undefined` 时 `resolveReasoningLevel` 直接放行，即「用路由默认」）。DSH 自带的 `auto-review` 同样不传该字段。仍保留 `reasoning-delta` 累积，模型若输出思考文本照样被解析。
+- **测试**：新增「flash 调用不得携带 reasoningEffort」的回归断言（记录实际传给 `llm.stream` 的 options 并检查字段缺失）。
+
+### 教训
+
+前几轮我把方向定在 `dsh-llm-pi-ai` 的 `getSupportedThinkingLevels`（它对无 reasoning 元数据的模型返回 `["off"]`，看起来没问题），但该部署的 provider 并不走那条路径。真正的突破口是**先让插件把失败原因写进自己的审计日志**（v0.6.3 的改动），一行日志就定位了问题——可诊断性本身就是修复的一部分。
+
 ## 0.6.3 — 2026-12-07
 
 ### 修复：设置页「加载规则失败：… "not found" is not valid JSON」

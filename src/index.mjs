@@ -1242,7 +1242,10 @@ export default {
           messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
           system: systemPrompt,
           temperature: 0,
-          reasoningEffort: 'off',
+          // 不传 reasoningEffort：显式传 'off' 会让不支持该档位的 provider/模型适配器直接抛
+          // `does not support reasoning effort "off"`（实测 pero/deepseek-flash 就是这样，
+          // 曾导致 flash 每次失败 → 全部 fail-safe 转人工）。省略即「用路由默认」，
+          // DSH 自带的 auto-review 同样不传。
           // 256：结论仅几个词，但模型偶发先输出复述/思考文本，64 会被截断导致解析失败
           maxTokens: 256,
           signal
