@@ -82,6 +82,7 @@ function makeCtx({ session, flashReply = 'SAFE', legacyPresets = false, webServe
     timer: {},
     webServer,
   }
+  const pendingInjects = []
   const ctx = {
     services,
     routes: webServer ? webServer.routes : null,
@@ -98,7 +99,43 @@ function makeCtx({ session, flashReply = 'SAFE', legacyPresets = false, webServe
     timeout(ms) {
       return new Promise((resolve) => setTimeout(() => resolve('timeout'), ms))
     },
+    /**
+     * 复刻 cordis 的 ctx.inject(deps, cb)：依赖就绪才回调，并给回调一个
+     * 「已注入这些依赖」的子 ctx（属性可访问）；未就绪则挂起，等测试显式 flush。
+     */
+    inject(deps, callback) {
+      const run = () => callback(childCtx(deps))
+      if (deps.every((d) => services[d] != null)) {
+        run()
+        return () => {}
+      }
+      pendingInjects.push({ deps, run })
+      return () => {}
+    },
+    /** 测试用：模拟依赖稍后就绪（如 webserver 行在本插件之后激活） */
+    flushInjects() {
+      for (let i = pendingInjects.length - 1; i >= 0; i--) {
+        const item = pendingInjects[i]
+        if (item.deps.every((d) => services[d] != null)) {
+          pendingInjects.splice(i, 1)
+          item.run()
+        }
+      }
+    },
     logger: { warn() {}, info() {}, error() {} },
+  }
+  /** 注入依赖后的子 ctx：deps 里的服务可属性访问，其余同父 ctx */
+  const childCtx = (deps) => {
+    const child = {
+      on: ctx.on,
+      effect: ctx.effect,
+      get: ctx.get,
+      inject: ctx.inject,
+      timeout: ctx.timeout,
+      logger: ctx.logger,
+    }
+    for (const key of deps) Object.defineProperty(child, key, { get: () => services[key], configurable: true })
+    return child
   }
   // 忠实复刻 cordis 的 fiber 过滤：*注入*的服务才能用属性访问（ctx.llm / ctx.permissionPresets），
   // 未注入的服务走属性访问会抛 `cannot get property "X" without inject`；ctx.get() 始终安全。
@@ -270,6 +307,14 @@ await test('flash 抛错 ×2 → 转人工（绝不自动放行）', async () =>
     reason: 'escalate sandbox to danger-full-access: 未知操作',
   })
   assert.equal(outcome, 'unavailable')
+
+  // 失败原因必须落到审计日志里：带 provider/model 路由 + 原始错误，
+  // 否则线上排查只能人肉翻终端（实际踩过的诊断盲点）。
+  const auditText = readFileSync(join(DSH_HOME, 'auto-approve', 'audit.log'), 'utf8')
+  const failedLine = auditText.split('\n').filter((l) => l.includes('FAILED')).at(-1) || ''
+  assert.match(failedLine, /FAILED/, '未记录 FAILED 审计行')
+  assert.match(failedLine, /flash\(deepseek-official\/deepseek-v4-flash\)/, '失败原因缺少 provider/model 路由')
+  assert.match(failedLine, /boom/, '失败原因缺少原始错误信息')
 })
 
 console.log('\n[4] 向后兼容 DSH 0.0.x')
@@ -358,9 +403,36 @@ await test('headless（无 webServer）时插件仍激活、审批监听器照�
   assert.ok(listeners.has('approval/request'), '无 webServer 时 approval/request 监听器仍应注册')
 })
 
+await test('webServer 后到（激活顺序）时路由仍会补注册', async () => {
+  currentSession = new FakeSession('s-12', cwd, [], 'auto-approve')
+  // 插件先激活，此刻 webServer 还没就绪
+  const { ctx } = makeCtx({ session: currentSession })
+  plugin.apply(ctx)
+  assert.equal(ctx.routes, null, '未就绪时不应有路由容器')
+
+  // webserver 行稍后才提供 webServer（线上就是这个顺序，v0.6.2 因此报 "not found"）
+  const ws = fakeWebServer()
+  ctx.services.webServer = ws
+  ctx.flushInjects()
+
+  for (const path of [
+    '/api/auto-approve/events',
+    '/api/auto-approve/rules',
+    '/api/auto-approve/setup',
+    '/api/auto-approve/diff',
+    '/api/auto-approve/revert',
+    '/api/auto-approve/snapshots-stats',
+    '/api/auto-approve/snapshots-clear',
+  ]) {
+    assert.ok(ws.routes.has(path), `webServer 后到时未补注册路由: ${path}`)
+  }
+})
+
 const failed = results.filter((r) => !r.ok)
 rmSync(targetFile, { force: true })
 rmSync(DSH_HOME, { recursive: true, force: true })
 
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) process.exit(1)
+
+

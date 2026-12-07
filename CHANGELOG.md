@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.3 — 2026-12-07
+
+### 修复：设置页「加载规则失败：… "not found" is not valid JSON」
+
+- **根因**：v0.6.2 用 `ctx.get('webServer')` 取服务，虽然不再抛错，但**不等待**服务就绪。本插件可能先于 `webserver` 行激活，此刻 `ctx.get('webServer')` 返回 `undefined`，三组路由被静默跳过（日志：`webServer 不可用，… API 未注册`），于是：
+  - 设置页 `/api/auto-approve/rules` 命中 webServer 兜底 → 返回纯文本 `not found` → 前端 `r.json()` 抛
+    `Unexpected token 'o', "not found" is not valid JSON`
+  - 提示条、审批视图、diff/撤销/快照全部拿不到数据
+- **修复**：改为 `ctx.inject(['webServer'], (webCtx) => { ... })` —— cordis 会在服务就绪后再执行注册；headless 下该服务永不出现，只是跳过路由，门禁本身照常工作（仍不把 `webServer` 写进顶层 `inject`）。路由的注销也挂到 `webCtx.effect`，随 webServer 作用域回收，避免 webServer 重启后重复注册报 `Duplicate`。
+- 真实 cordis 复现并验证：插件先挂载、webServer 后到时，修复前注册 0 条，修复后补注册 7 条。
+
+### 改进：Flash 失败原因写入审计日志
+
+线上实测踩到 `FAILED … path=flash-failed`（判定失败 → fail-safe 转人工），但插件只把错误 `console.error` 到终端，审计里只有「失败」两个字，排查必须人肉翻日志。
+
+- `callFlash` 的异常统一包上 `provider/model` 路由：`flash(pero/deepseek-flash) <name>: <message> [code=…] [cause=…]`
+- `withRetry` 把首次/重试的失败原因一并带回；FAILED 审计行与 `events.jsonl` 的 `failure` 字段都记录该原因
+- 测试断言：Flash 抛错时审计行必须含 `FAILED` + 路由 + 原始错误
+
+### 测试
+
+- 测试桩新增 `ctx.inject()` / `flushInjects()`，忠实复刻 cordis 的注入等待语义；新增「webServer 后到（激活顺序）时路由仍会补注册」用例。
+- `npm test`：12 + 5 全绿。
+
 ## 0.6.2 — 2026-12-07
 
 ### 修复：v0.6.0 引入的回归 —— 7 条 webServer 路由全部注册失败

@@ -445,6 +445,8 @@ function recordApprovalEvent(sessionId, toolName, mode, reason, justification, v
   if (o.category) ev.category = o.category
   // path：判定路径标识（hard-category / unknown-category / deny-rule / deny / flash-failed / neutral-reject / neutral-confirm）
   if (o.path) ev.path = o.path
+  // failure：flash / 同类验证失败的具体原因（含 provider/model 路由），供审计与排查
+  if (o.failure) ev.failure = String(o.failure).slice(0, 300)
   try {
     ensureDataDir()
     appendFileSync(EVENTS_PATH, JSON.stringify(ev) + '\n', 'utf8')
@@ -873,310 +875,317 @@ export default {
     const llm = ctx.llm
     const permissionPresets = ctx.permissionPresets
     const agentDefaultModel = ctx.get('agentDefaultModel')
-    // webServer 不进 inject（headless profile 没有它，写进 inject 会让整插件不激活）。
-    // 但必须用 ctx.get() 取：cordis 里 webServer 由兄弟插件提供，未声明 inject 时
-    // 「属性访问」ctx.webServer 会直接抛 `cannot get property "webServer" without inject`，
-    // 而 ctx.get() 安全返回 undefined —— v0.6.0 在这里踩过坑，路由全注册失败。
-    const webServer = ctx.get('webServer')
     const PRESET_NAME = 'auto-approve'
 
     // ---- 自动放行事件 API（client 审查界面轮询；按会话过滤 + since 增量） ----
+    // webServer 不写进顶层 inject（headless profile 没有它，写进去会让整插件不激活），
+    // 也不能用 ctx.webServer / ctx.get() 现取：
+    //   - ctx.webServer 属性访问在未声明 inject 时直接抛
+    //     `cannot get property "webServer" without inject`（v0.6.0 踩过）
+    //   - ctx.get() 不抛，但**不等**服务就绪；本插件可能先于 `webserver` 行激活，
+    //     拿到 undefined 后路由被静默跳过（设置页因此报 `not found`，v0.6.2 踩过）
+    // 正确姿势是 ctx.inject(['webServer'], cb)：服务就绪后再注册；headless 下永不就绪，
+    // 只是跳过路由，门禁本身照常工作。
     let offEventsRoute = null
-    try {
-      if (webServer && typeof webServer.register === 'function') {
-        offEventsRoute = webServer.register({
-          kind: 'exact',
-          path: '/api/auto-approve/events',
-          handler: async (req, res) => {
-            if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return }
-            const url = new URL(req.url, 'http://localhost')
-            const sessionId = url.searchParams.get('sessionId') || ''
-            const since = Number.parseInt(url.searchParams.get('since') || '0', 10) || 0
-            const events = []
-            try {
-              const text = readFileSync(EVENTS_PATH, 'utf8')
-              for (const line of text.split('\n')) {
-                if (!line.trim()) continue
-                try {
-                  const ev = JSON.parse(line)
-                  if (!Number.isInteger(ev.id) || ev.id <= since) continue
-                  if (sessionId && ev.sessionId !== sessionId) continue
-                  events.push(ev)
-                } catch { /* 跳过坏行 */ }
-              }
-            } catch { /* events 文件不存在：返回空 */ }
-            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
-            res.end(JSON.stringify({ events }))
-          },
-        })
-        console.log(`[${NAME}] 事件 API 已注册：/api/auto-approve/events`)
-      } else {
-        console.warn(`[${NAME}] webServer 不可用，审查事件 API 未注册`)
-      }
-    } catch (error) {
-      console.error(`[${NAME}] 注册事件 API 失败`, error)
-    }
-
-    // ---- 规则管理 API（设置页：查看/修改放行与阻塞规则 + 一键初始化） ----
-    let offRulesRoute = null
-    let offSetupRoute = null
-    try {
-      if (webServer && typeof webServer.register === 'function') {
-        offRulesRoute = webServer.register({
-          kind: 'exact',
-          path: '/api/auto-approve/rules',
-          handler: async (req, res) => {
-            const send = (code, obj) => {
-              res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
-              res.end(JSON.stringify(obj))
-            }
-            try {
-              if (req.method === 'GET' || req.method === 'HEAD') {
-                return send(200, getRulesSnapshot())
-              }
-              if (req.method === 'POST') {
-                const body = await readBody(req)
-                const op = String(body.op || '')
-                const kind = String(body.kind || '')
-                const result = applyRuleOp(op, kind, body.value)
-                return send(result.ok ? 200 : 400, result)
-              }
-              return send(405, { ok: false, error: 'method not allowed' })
-            } catch (e) {
-              send(400, { ok: false, error: String((e && e.message) || e) })
-            }
-          },
-        })
-        offSetupRoute = webServer.register({
-          kind: 'exact',
-          path: '/api/auto-approve/setup',
-          handler: async (req, res) => {
-            const send = (code, obj) => {
-              res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
-              res.end(JSON.stringify(obj))
-            }
-            try {
-              if (req.method === 'GET' || req.method === 'HEAD') {
-                return send(200, getSetupState())
-              }
-              if (req.method === 'POST') {
-                return send(200, ensureAutoApprovePreset())
-              }
-              return send(405, { ok: false, error: 'method not allowed' })
-            } catch (e) {
-              send(400, { ok: false, error: String((e && e.message) || e) })
-            }
-          },
-        })
-        console.log(`[${NAME}] 规则/初始化 API 已注册：/api/auto-approve/rules, /setup`)
-      } else {
-        console.warn(`[${NAME}] webServer 不可用，规则/初始化 API 未注册`)
-      }
-    } catch (error) {
-      console.error(`[${NAME}] 注册规则/初始化 API 失败`, error)
-    }
-
-    // ---- diff / 撤销 / 快照管理 API ----
-    let offDiffRoute = null
-    let offRevertRoute = null
-    let offSnapStatsRoute = null
-    let offSnapClearRoute = null
-
-    /** 投递消息到会话（撤销指令）；复用 workspace-panels 的 chatSend 机制 */
-    const sendToSession = async (sessionId, content) => {
-      // DSH 用户消息 content 必须是块数组；裸字符串会被 GUI 渲染器按字符迭代，
-      // 每个字符渲染成一个「附加内容块」占位符，导致对话界面错乱（v0.5.0 事故根因）。
-      const textBlock = [{ type: 'text', text: content }]
-      const typertGateway = ctx.get('typertGateway')
-      if (typertGateway && typeof typertGateway.invoke === 'function') {
-        try {
-          await typertGateway.invoke({ namespace: 'session', method: 'prompt', args: { sessionId, mode: 'queue', content: textBlock } })
-          return { ok: true, via: 'gateway' }
-        } catch (e) {
-          console.log(`[${NAME}] gateway 投递失败，改用 followup：${(e && e.message) || e}`)
-        }
-      }
-      const agents = ctx.get('agents')
-      if (agents && typeof agents.get === 'function') {
-        const agent = agents.get(sessionId)
-        if (agent && typeof agent.followup === 'function') {
-          agent.followup({
-            id: 'ag-revert-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1e9).toString(36),
-            role: 'user',
-            content: textBlock,
-            source: { kind: 'user' },
-          })
-          return { ok: true, via: 'followup' }
-        }
-      }
-      return { ok: false, error: '没有可用的消息投递通道' }
-    }
-
-    try {
-      if (webServer && typeof webServer.register === 'function') {
-        const send = (res, code, obj) => {
-          res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
-          res.end(JSON.stringify(obj))
-        }
-
-        offDiffRoute = webServer.register({
-          kind: 'exact',
-          path: '/api/auto-approve/diff',
-          handler: async (req, res) => {
-            try {
-              if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { ok: false, error: 'method not allowed' })
+    ctx.inject(['webServer'], (webCtx) => {
+      const webServer = webCtx.webServer
+      try {
+        if (webServer && typeof webServer.register === 'function') {
+          offEventsRoute = webServer.register({
+            kind: 'exact',
+            path: '/api/auto-approve/events',
+            handler: async (req, res) => {
+              if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return }
               const url = new URL(req.url, 'http://localhost')
-              const eventId = Number.parseInt(url.searchParams.get('eventId') || '', 10)
-              const path = url.searchParams.get('path') || ''
-              if (!Number.isInteger(eventId) || !path) return send(res, 400, { ok: false, error: 'eventId/path 必填' })
-              const snaps = loadEventSnapshots(eventId)
-              // client 传的是 justification 中的原始路径（可能绝对/相对/裸文件名），多基准对齐快照的绝对路径
-              const base = resolveAbsPath(path)
-              const baseName = String(path).split('/').pop()
-              const snap = snaps.find((s) => s.path === base || s.path === path)
-                || snaps.find((s) => s.path.endsWith('/' + path) || (baseName && s.path.endsWith('/' + baseName)))
-              if (!snap) return send(res, 404, { ok: false, error: '该事件没有此文件的快照' })
-              const before = snap.content
-              const after = readSnapshotFile(snap.path)
-              const result = diffLines(before, after == null ? null : after)
-              send(res, 200, {
-                ok: true,
-                path,
-                eventId,
-                beforeExists: before != null,
-                afterExists: after != null,
-                changedLines: result.changedLines,
-                hunks: result.hunks || [],
-                stats: result.stats,
-              })
-            } catch (e) {
-              send(res, 400, { ok: false, error: String((e && e.message) || e) })
-            }
-          },
-        })
-
-        offRevertRoute = webServer.register({
-          kind: 'exact',
-          path: '/api/auto-approve/revert',
-          handler: async (req, res) => {
-            try {
-              if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'method not allowed' })
-              const body = await readBody(req)
-              const sessionId = String(body.sessionId || '')
-              const eventId = Number.parseInt(String(body.eventId || ''), 10)
-              if (!sessionId || !Number.isInteger(eventId)) return send(res, 400, { ok: false, error: 'sessionId/eventId 必填' })
-              // 读取事件信息组装撤销指令
-              const event = (() => {
-                try {
-                  const text = readFileSync(EVENTS_PATH, 'utf8')
-                  for (const line of text.split('\n')) {
-                    if (!line.trim()) continue
-                    try {
-                      const ev = JSON.parse(line)
-                      if (ev.id === eventId) return ev
-                    } catch { /* 跳过 */ }
-                  }
-                } catch { /* 无 */ }
-                return null
-              })()
-              if (!event) return send(res, 404, { ok: false, error: '未找到该事件' })
-              const files = (event.files || []).map((f) => '`' + f + '`').join('、')
-              const snapDir = SNAPSHOTS_DIR
-              // 快照缺失保护：快照被清除后，撤销指令应如实告知 agent，避免其盲目恢复
-              const snaps = loadEventSnapshots(eventId)
-              const snapHint = snaps.length > 0
-                ? '改动前的文件内容快照保存在 ' + snapDir + '（按事件 ID 命名），可参考恢复；请确认改动内容后执行撤销。'
-                : '注意：该事件已无可用快照（可能已被清除），请基于当前文件内容判断如何恢复原状；无法确定时请先说明再操作。'
-              const content = '请撤销以下自动审批操作带来的文件改动（恢复为审批前的状态）：\n' +
-                '- 操作：' + (event.justification || event.reason || '(无说明)') + '\n' +
-                '- 涉及文件：' + (files || '(未知)') + '\n' +
-                '- 判定：' + (event.verdict || 'auto') + '（自动放行）\n' +
-                '- 事件时间：' + (event.ts || '') + '\n' +
-                snapHint
-              const result = await sendToSession(sessionId, content)
-              audit(`REVERT  event=${eventId} session=${sessionId} via=${result.via || 'none'} | ${event.justification ? event.justification.slice(0, 80) : ''}`)
-              send(res, result.ok ? 200 : 500, result)
-            } catch (e) {
-              send(res, 400, { ok: false, error: String((e && e.message) || e) })
-            }
-          },
-        })
-
-        offSnapStatsRoute = webServer.register({
-          kind: 'exact',
-          path: '/api/auto-approve/snapshots-stats',
-          handler: async (req, res) => {
-            try {
-              const url = new URL(req.url, 'http://localhost')
-              const filterSession = url.searchParams.get('sessionId') || ''
-              let count = 0
-              let bytes = 0
-              const ids = []
-              const files = {} // eventId → 该事件快照中的文件绝对路径列表（文件级 diff 可点击判断）
+              const sessionId = url.searchParams.get('sessionId') || ''
+              const since = Number.parseInt(url.searchParams.get('since') || '0', 10) || 0
+              const events = []
               try {
-                for (const name of readdirSyncSafe(SNAPSHOTS_DIR)) {
-                  if (!name.endsWith('.json')) continue
-                  const id = String(name).slice(0, -'.json'.length)
-                  // 按会话过滤：读快照 JSON 匹配 sessionId（无过滤时全部计入）
-                  if (filterSession && !snapshotMatchesSession(join(SNAPSHOTS_DIR, name), filterSession)) continue
-                  count++
-                  ids.push(id)
-                  try { bytes += statSyncSafe(join(SNAPSHOTS_DIR, name)) } catch { /* 跳过 */ }
+                const text = readFileSync(EVENTS_PATH, 'utf8')
+                for (const line of text.split('\n')) {
+                  if (!line.trim()) continue
                   try {
-                    const data = JSON.parse(readFileSync(join(SNAPSHOTS_DIR, name), 'utf8'))
-                    if (Array.isArray(data.snapshots)) {
-                      files[id] = data.snapshots.map(function (s) { return String(s && s.path || '') }).filter(Boolean)
-                    }
-                  } catch { /* 快照文件损坏则忽略 */ }
+                    const ev = JSON.parse(line)
+                    if (!Number.isInteger(ev.id) || ev.id <= since) continue
+                    if (sessionId && ev.sessionId !== sessionId) continue
+                    events.push(ev)
+                  } catch { /* 跳过坏行 */ }
                 }
-              } catch { /* 目录不存在 */ }
-              send(res, 200, { ok: true, count, bytes, ids, files, sessionId: filterSession || null })
-            } catch (e) {
-              send(res, 400, { ok: false, error: String((e && e.message) || e) })
-            }
-          },
-        })
-
-        offSnapClearRoute = webServer.register({
-          kind: 'exact',
-          path: '/api/auto-approve/snapshots-clear',
-          handler: async (req, res) => {
-            try {
-              if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'method not allowed' })
-              const body = await readBody(req)
-              const filterSession = String((body && body.sessionId) || '')
-              let removed = 0
-              try {
-                for (const name of readdirSyncSafe(SNAPSHOTS_DIR)) {
-                  if (!name.endsWith('.json')) continue
-                  // 按会话过滤：不匹配则跳过（无过滤时全清）
-                  if (filterSession && !snapshotMatchesSession(join(SNAPSHOTS_DIR, name), filterSession)) continue
-                  try { rmSyncSafe(join(SNAPSHOTS_DIR, name)); removed++ } catch { /* 跳过 */ }
-                }
-              } catch { /* 目录不存在 */ }
-              audit(`CONFIG  snapshots-clear session=${filterSession || '*'} removed=${removed}`)
-              send(res, 200, { ok: true, removed, sessionId: filterSession || null })
-            } catch (e) {
-              send(res, 400, { ok: false, error: String((e && e.message) || e) })
-            }
-          },
-        })
-
-        console.log(`[${NAME}] diff/撤销/快照 API 已注册`)
-      } else {
-        console.warn(`[${NAME}] webServer 不可用，diff/快照 API 未注册`)
+              } catch { /* events 文件不存在：返回空 */ }
+              res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
+              res.end(JSON.stringify({ events }))
+            },
+          })
+          console.log(`[${NAME}] 事件 API 已注册：/api/auto-approve/events`)
+        } else {
+          console.warn(`[${NAME}] webServer 不可用，审查事件 API 未注册`)
+        }
+      } catch (error) {
+        console.error(`[${NAME}] 注册事件 API 失败`, error)
       }
-    } catch (error) {
-      console.error(`[${NAME}] 注册 diff/快照 API 失败`, error)
-    }
-    ctx.effect(() => () => {
-      if (offEventsRoute) { try { offEventsRoute() } catch (e) {} }
-      if (offRulesRoute) { try { offRulesRoute() } catch (e) {} }
-      if (offSetupRoute) { try { offSetupRoute() } catch (e) {} }
-      if (offDiffRoute) { try { offDiffRoute() } catch (e) {} }
-      if (offRevertRoute) { try { offRevertRoute() } catch (e) {} }
-      if (offSnapStatsRoute) { try { offSnapStatsRoute() } catch (e) {} }
-      if (offSnapClearRoute) { try { offSnapClearRoute() } catch (e) {} }
+
+      // ---- 规则管理 API（设置页：查看/修改放行与阻塞规则 + 一键初始化） ----
+      let offRulesRoute = null
+      let offSetupRoute = null
+      try {
+        if (webServer && typeof webServer.register === 'function') {
+          offRulesRoute = webServer.register({
+            kind: 'exact',
+            path: '/api/auto-approve/rules',
+            handler: async (req, res) => {
+              const send = (code, obj) => {
+                res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
+                res.end(JSON.stringify(obj))
+              }
+              try {
+                if (req.method === 'GET' || req.method === 'HEAD') {
+                  return send(200, getRulesSnapshot())
+                }
+                if (req.method === 'POST') {
+                  const body = await readBody(req)
+                  const op = String(body.op || '')
+                  const kind = String(body.kind || '')
+                  const result = applyRuleOp(op, kind, body.value)
+                  return send(result.ok ? 200 : 400, result)
+                }
+                return send(405, { ok: false, error: 'method not allowed' })
+              } catch (e) {
+                send(400, { ok: false, error: String((e && e.message) || e) })
+              }
+            },
+          })
+          offSetupRoute = webServer.register({
+            kind: 'exact',
+            path: '/api/auto-approve/setup',
+            handler: async (req, res) => {
+              const send = (code, obj) => {
+                res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
+                res.end(JSON.stringify(obj))
+              }
+              try {
+                if (req.method === 'GET' || req.method === 'HEAD') {
+                  return send(200, getSetupState())
+                }
+                if (req.method === 'POST') {
+                  return send(200, ensureAutoApprovePreset())
+                }
+                return send(405, { ok: false, error: 'method not allowed' })
+              } catch (e) {
+                send(400, { ok: false, error: String((e && e.message) || e) })
+              }
+            },
+          })
+          console.log(`[${NAME}] 规则/初始化 API 已注册：/api/auto-approve/rules, /setup`)
+        } else {
+          console.warn(`[${NAME}] webServer 不可用，规则/初始化 API 未注册`)
+        }
+      } catch (error) {
+        console.error(`[${NAME}] 注册规则/初始化 API 失败`, error)
+      }
+
+      // ---- diff / 撤销 / 快照管理 API ----
+      let offDiffRoute = null
+      let offRevertRoute = null
+      let offSnapStatsRoute = null
+      let offSnapClearRoute = null
+
+      /** 投递消息到会话（撤销指令）；复用 workspace-panels 的 chatSend 机制 */
+      const sendToSession = async (sessionId, content) => {
+        // DSH 用户消息 content 必须是块数组；裸字符串会被 GUI 渲染器按字符迭代，
+        // 每个字符渲染成一个「附加内容块」占位符，导致对话界面错乱（v0.5.0 事故根因）。
+        const textBlock = [{ type: 'text', text: content }]
+        const typertGateway = ctx.get('typertGateway')
+        if (typertGateway && typeof typertGateway.invoke === 'function') {
+          try {
+            await typertGateway.invoke({ namespace: 'session', method: 'prompt', args: { sessionId, mode: 'queue', content: textBlock } })
+            return { ok: true, via: 'gateway' }
+          } catch (e) {
+            console.log(`[${NAME}] gateway 投递失败，改用 followup：${(e && e.message) || e}`)
+          }
+        }
+        const agents = ctx.get('agents')
+        if (agents && typeof agents.get === 'function') {
+          const agent = agents.get(sessionId)
+          if (agent && typeof agent.followup === 'function') {
+            agent.followup({
+              id: 'ag-revert-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1e9).toString(36),
+              role: 'user',
+              content: textBlock,
+              source: { kind: 'user' },
+            })
+            return { ok: true, via: 'followup' }
+          }
+        }
+        return { ok: false, error: '没有可用的消息投递通道' }
+      }
+
+      try {
+        if (webServer && typeof webServer.register === 'function') {
+          const send = (res, code, obj) => {
+            res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
+            res.end(JSON.stringify(obj))
+          }
+
+          offDiffRoute = webServer.register({
+            kind: 'exact',
+            path: '/api/auto-approve/diff',
+            handler: async (req, res) => {
+              try {
+                if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { ok: false, error: 'method not allowed' })
+                const url = new URL(req.url, 'http://localhost')
+                const eventId = Number.parseInt(url.searchParams.get('eventId') || '', 10)
+                const path = url.searchParams.get('path') || ''
+                if (!Number.isInteger(eventId) || !path) return send(res, 400, { ok: false, error: 'eventId/path 必填' })
+                const snaps = loadEventSnapshots(eventId)
+                // client 传的是 justification 中的原始路径（可能绝对/相对/裸文件名），多基准对齐快照的绝对路径
+                const base = resolveAbsPath(path)
+                const baseName = String(path).split('/').pop()
+                const snap = snaps.find((s) => s.path === base || s.path === path)
+                  || snaps.find((s) => s.path.endsWith('/' + path) || (baseName && s.path.endsWith('/' + baseName)))
+                if (!snap) return send(res, 404, { ok: false, error: '该事件没有此文件的快照' })
+                const before = snap.content
+                const after = readSnapshotFile(snap.path)
+                const result = diffLines(before, after == null ? null : after)
+                send(res, 200, {
+                  ok: true,
+                  path,
+                  eventId,
+                  beforeExists: before != null,
+                  afterExists: after != null,
+                  changedLines: result.changedLines,
+                  hunks: result.hunks || [],
+                  stats: result.stats,
+                })
+              } catch (e) {
+                send(res, 400, { ok: false, error: String((e && e.message) || e) })
+              }
+            },
+          })
+
+          offRevertRoute = webServer.register({
+            kind: 'exact',
+            path: '/api/auto-approve/revert',
+            handler: async (req, res) => {
+              try {
+                if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'method not allowed' })
+                const body = await readBody(req)
+                const sessionId = String(body.sessionId || '')
+                const eventId = Number.parseInt(String(body.eventId || ''), 10)
+                if (!sessionId || !Number.isInteger(eventId)) return send(res, 400, { ok: false, error: 'sessionId/eventId 必填' })
+                // 读取事件信息组装撤销指令
+                const event = (() => {
+                  try {
+                    const text = readFileSync(EVENTS_PATH, 'utf8')
+                    for (const line of text.split('\n')) {
+                      if (!line.trim()) continue
+                      try {
+                        const ev = JSON.parse(line)
+                        if (ev.id === eventId) return ev
+                      } catch { /* 跳过 */ }
+                    }
+                  } catch { /* 无 */ }
+                  return null
+                })()
+                if (!event) return send(res, 404, { ok: false, error: '未找到该事件' })
+                const files = (event.files || []).map((f) => '`' + f + '`').join('、')
+                const snapDir = SNAPSHOTS_DIR
+                // 快照缺失保护：快照被清除后，撤销指令应如实告知 agent，避免其盲目恢复
+                const snaps = loadEventSnapshots(eventId)
+                const snapHint = snaps.length > 0
+                  ? '改动前的文件内容快照保存在 ' + snapDir + '（按事件 ID 命名），可参考恢复；请确认改动内容后执行撤销。'
+                  : '注意：该事件已无可用快照（可能已被清除），请基于当前文件内容判断如何恢复原状；无法确定时请先说明再操作。'
+                const content = '请撤销以下自动审批操作带来的文件改动（恢复为审批前的状态）：\n' +
+                  '- 操作：' + (event.justification || event.reason || '(无说明)') + '\n' +
+                  '- 涉及文件：' + (files || '(未知)') + '\n' +
+                  '- 判定：' + (event.verdict || 'auto') + '（自动放行）\n' +
+                  '- 事件时间：' + (event.ts || '') + '\n' +
+                  snapHint
+                const result = await sendToSession(sessionId, content)
+                audit(`REVERT  event=${eventId} session=${sessionId} via=${result.via || 'none'} | ${event.justification ? event.justification.slice(0, 80) : ''}`)
+                send(res, result.ok ? 200 : 500, result)
+              } catch (e) {
+                send(res, 400, { ok: false, error: String((e && e.message) || e) })
+              }
+            },
+          })
+
+          offSnapStatsRoute = webServer.register({
+            kind: 'exact',
+            path: '/api/auto-approve/snapshots-stats',
+            handler: async (req, res) => {
+              try {
+                const url = new URL(req.url, 'http://localhost')
+                const filterSession = url.searchParams.get('sessionId') || ''
+                let count = 0
+                let bytes = 0
+                const ids = []
+                const files = {} // eventId → 该事件快照中的文件绝对路径列表（文件级 diff 可点击判断）
+                try {
+                  for (const name of readdirSyncSafe(SNAPSHOTS_DIR)) {
+                    if (!name.endsWith('.json')) continue
+                    const id = String(name).slice(0, -'.json'.length)
+                    // 按会话过滤：读快照 JSON 匹配 sessionId（无过滤时全部计入）
+                    if (filterSession && !snapshotMatchesSession(join(SNAPSHOTS_DIR, name), filterSession)) continue
+                    count++
+                    ids.push(id)
+                    try { bytes += statSyncSafe(join(SNAPSHOTS_DIR, name)) } catch { /* 跳过 */ }
+                    try {
+                      const data = JSON.parse(readFileSync(join(SNAPSHOTS_DIR, name), 'utf8'))
+                      if (Array.isArray(data.snapshots)) {
+                        files[id] = data.snapshots.map(function (s) { return String(s && s.path || '') }).filter(Boolean)
+                      }
+                    } catch { /* 快照文件损坏则忽略 */ }
+                  }
+                } catch { /* 目录不存在 */ }
+                send(res, 200, { ok: true, count, bytes, ids, files, sessionId: filterSession || null })
+              } catch (e) {
+                send(res, 400, { ok: false, error: String((e && e.message) || e) })
+              }
+            },
+          })
+
+          offSnapClearRoute = webServer.register({
+            kind: 'exact',
+            path: '/api/auto-approve/snapshots-clear',
+            handler: async (req, res) => {
+              try {
+                if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'method not allowed' })
+                const body = await readBody(req)
+                const filterSession = String((body && body.sessionId) || '')
+                let removed = 0
+                try {
+                  for (const name of readdirSyncSafe(SNAPSHOTS_DIR)) {
+                    if (!name.endsWith('.json')) continue
+                    // 按会话过滤：不匹配则跳过（无过滤时全清）
+                    if (filterSession && !snapshotMatchesSession(join(SNAPSHOTS_DIR, name), filterSession)) continue
+                    try { rmSyncSafe(join(SNAPSHOTS_DIR, name)); removed++ } catch { /* 跳过 */ }
+                  }
+                } catch { /* 目录不存在 */ }
+                audit(`CONFIG  snapshots-clear session=${filterSession || '*'} removed=${removed}`)
+                send(res, 200, { ok: true, removed, sessionId: filterSession || null })
+              } catch (e) {
+                send(res, 400, { ok: false, error: String((e && e.message) || e) })
+              }
+            },
+          })
+
+          console.log(`[${NAME}] diff/撤销/快照 API 已注册`)
+        } else {
+          console.warn(`[${NAME}] webServer 不可用，diff/快照 API 未注册`)
+        }
+      } catch (error) {
+        console.error(`[${NAME}] 注册 diff/快照 API 失败`, error)
+      }
+      // 路由注册物随 webServer 作用域回收（webServer 卸载 / 插件卸载都会触发）
+      webCtx.effect(() => () => {
+        if (offEventsRoute) { try { offEventsRoute() } catch (e) {} }
+        if (offRulesRoute) { try { offRulesRoute() } catch (e) {} }
+        if (offSetupRoute) { try { offSetupRoute() } catch (e) {} }
+        if (offDiffRoute) { try { offDiffRoute() } catch (e) {} }
+        if (offRevertRoute) { try { offRevertRoute() } catch (e) {} }
+        if (offSnapStatsRoute) { try { offSnapStatsRoute() } catch (e) {} }
+        if (offSnapClearRoute) { try { offSnapClearRoute() } catch (e) {} }
+      })
     })
 
     const resolveModel = () => {
@@ -1194,6 +1203,28 @@ export default {
     }
 
     /**
+     * 把任意错误压成一行可读文本（name / message / code / cause）。
+     * 用于把 flash 失败原因写进 audit.log —— 之前只 console.error 到终端，
+     * 用户排查时必须人肉翻日志，这是实际踩过的诊断盲点。
+     * @param {unknown} error 捕获到的错误
+     * @returns {string} 单行描述（不含换行）
+     */
+    const describeError = (error) => {
+      if (!error) return '未知错误'
+      const parts = []
+      if (error.name && error.name !== 'Error') parts.push(String(error.name))
+      if (error.message) parts.push(String(error.message))
+      if (error.code) parts.push(`code=${error.code}`)
+      const cause = error.cause
+      if (cause && typeof cause === 'object') {
+        const causeText = [cause.code, cause.message].filter(Boolean).join(' ')
+        if (causeText) parts.push(`cause=${causeText}`)
+      }
+      const text = (parts.length > 0 ? parts.join(': ') : String(error)).replace(/\s+/g, ' ').trim()
+      return text.slice(0, 300)
+    }
+
+    /**
      * 底层 flash 调用：流式请求并累积文本输出（可取消）。
      * 由 judgeOnce / verifySimilarity 共用；异常向上抛，由 withRetry 决定重试或降级。
      * @returns {Promise<string>} 模型原始输出文本
@@ -1201,23 +1232,30 @@ export default {
     const callFlash = async (userText, systemPrompt, signal) => {
       const { provider, model } = resolveModel()
       let text = ''
-      for await (const chunk of llm.stream({
-        provider,
-        model,
-        messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
-        system: systemPrompt,
-        temperature: 0,
-        reasoningEffort: 'off',
-        // 256：结论仅几个词，但模型偶发先输出复述/思考文本，64 会被截断导致解析失败
-        maxTokens: 256,
-        signal
-      })) {
-        if (chunk.type === 'text-delta') text += chunk.text
-        else if (chunk.type === 'reasoning-delta') text += chunk.text
-        else if (chunk.type === 'finish' && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
-          const failure = chunk.reason.failure && chunk.reason.failure.message ? chunk.reason.failure.message : chunk.reason.kind
-          throw new Error('flash 调用失败: ' + failure)
+      // 把路由（provider/model）钉进错误信息：flash 失败最常见的原因就是路由解析错
+      // （agentDefaultModel 指向的 provider/model 在当前部署不存在），不带路由就只能靠猜。
+      const route = `${provider}/${model}`
+      try {
+        for await (const chunk of llm.stream({
+          provider,
+          model,
+          messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+          system: systemPrompt,
+          temperature: 0,
+          reasoningEffort: 'off',
+          // 256：结论仅几个词，但模型偶发先输出复述/思考文本，64 会被截断导致解析失败
+          maxTokens: 256,
+          signal
+        })) {
+          if (chunk.type === 'text-delta') text += chunk.text
+          else if (chunk.type === 'reasoning-delta') text += chunk.text
+          else if (chunk.type === 'finish' && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
+            const failure = chunk.reason.failure && chunk.reason.failure.message ? chunk.reason.failure.message : chunk.reason.kind
+            throw new Error('flash 调用失败: ' + failure)
+          }
         }
+      } catch (error) {
+        throw new Error(`flash(${route}) ${describeError(error)}`, { cause: error })
       }
       return text
     }
@@ -1320,35 +1358,38 @@ export default {
         }
       }
 
+      let firstFailure = ''
       try {
         const first = await runOnce()
         if (!first.timedOut) return first
+        firstFailure = `超时 ${timeoutMs}ms`
         console.warn(`[${NAME}] ${label} 超时(${timeoutMs}ms)，重试 1 次`)
       } catch (error) {
+        firstFailure = describeError(error)
         console.error(`[${NAME}] ${label} 异常，重试 1 次`, error)
       }
       try {
         const second = await runOnce()
         if (!second.timedOut) return second
+        console.warn(`[${NAME}] ${label} 两次超时(${timeoutMs}ms×2)`)
+        return { failed: true, failure: `${firstFailure}; 重试超时 ${timeoutMs}ms` }
       } catch (error) {
         console.error(`[${NAME}] ${label} 重试仍异常`, error)
-        return { failed: true }
+        return { failed: true, failure: `${firstFailure}; 重试异常: ${describeError(error)}` }
       }
-      console.warn(`[${NAME}] ${label} 两次超时(${timeoutMs}ms×2)`)
-      return { failed: true }
     }
 
-    /** flash 风险判定（带超时重试）：失败 → { verdict:'risky', category:'neutral', failed:true }（fail-safe） */
+    /** flash 风险判定（带超时重试）：失败 → { verdict:'risky', category:'neutral', failed:true, failure }（fail-safe） */
     const judgeWithFlash = async (toolName, mode, justification) => {
       const result = await withRetry((signal) => judgeOnce(toolName, mode, justification, signal), 'flash 判断')
-      if (result.failed) return { verdict: 'risky', category: 'neutral', timedOut: true, failed: true }
+      if (result.failed) return { verdict: 'risky', category: 'neutral', timedOut: true, failed: true, failure: result.failure }
       return result
     }
 
-    /** 同类验证（带超时重试）：失败 → { verdict:'different', failed:true }（fail-safe：验证失败按不同类处理） */
+    /** 同类验证（带超时重试）：失败 → { verdict:'different', failed:true, failure }（fail-safe：验证失败按不同类处理） */
     const verifySimilarityWithRetry = async (toolName, mode, justification, samples) => {
       const result = await withRetry((signal) => verifySimilarity(toolName, mode, justification, samples, signal), '同类验证')
-      if (result.failed) return { verdict: 'different', failed: true }
+      if (result.failed) return { verdict: 'different', failed: true, failure: result.failure }
       return result
     }
 
@@ -1391,13 +1432,14 @@ export default {
         const filesOpt = toolFiles ? { files: toolFiles, baseDir: sessionCwdPath } : { baseDir: sessionCwdPath }
 
         // 转人工统一处理：记录 pending → 交下游（web answerer）→ 记录终态事件（关闭提示条）
-        const forwardToHuman = async (sid, tName, tMode, rsn, jst, cat, why) => {
-          recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-pending', Object.assign({ kind: 'manual-pending', category: cat || '', path: why }, filesOpt))
+        const forwardToHuman = async (sid, tName, tMode, rsn, jst, cat, why, failure) => {
+          const extra = failure ? { failure } : {}
+          recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-pending', Object.assign({ kind: 'manual-pending', category: cat || '', path: why }, extra, filesOpt))
           const out = await next()
           if (out === 'allowed-once') {
-            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-approved', Object.assign({ kind: 'manual-approved', category: cat || '', path: why }, filesOpt))
+            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-approved', Object.assign({ kind: 'manual-approved', category: cat || '', path: why }, extra, filesOpt))
           } else if (out === 'rejected') {
-            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-rejected', Object.assign({ kind: 'manual-rejected', category: cat || '', path: why }, filesOpt))
+            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-rejected', Object.assign({ kind: 'manual-rejected', category: cat || '', path: why }, extra, filesOpt))
           }
           return out
         }
@@ -1417,7 +1459,7 @@ export default {
         }
 
         // 3. flash 判定
-        const { verdict, category, timedOut, failed } = await judgeWithFlash(toolName, mode, justification)
+        const { verdict, category, timedOut, failed, failure } = await judgeWithFlash(toolName, mode, justification)
 
         if (verdict === 'safe') {
           audit(`ALLOW   ${toolName} mode=${mode || 'none'} (flash-safe${timedOut ? '，重试后' : ''})`)
@@ -1429,8 +1471,8 @@ export default {
 
         // 4a. flash 完全失败（超时×2/异常×2）→ 转人工（fail-safe：无法判断绝不自动放行）
         if (failed) {
-          audit(`FAILED  ${toolName} mode=${mode || 'none'} → 人工 | ${reason.slice(0, 120)}`)
-          return forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'flash-failed')
+          audit(`FAILED  ${toolName} mode=${mode || 'none'} → 人工 | ${failure || '原因未知'} | ${reason.slice(0, 120)}`)
+          return forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'flash-failed', failure)
         }
 
         // 4b. 硬风险类别（deletion/credential/remote/system/bulk）→ 直接转人工（必须人工确认，不计数不学习）
