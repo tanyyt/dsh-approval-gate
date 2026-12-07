@@ -239,6 +239,26 @@ await test('自动审批预设被识别，白名单 workspace-write 自动放行
   assert.ok(ev.files.includes(targetFile), 'callId 回溯未取到结构化 file_path')
 })
 
+await test('命中 allowRules 时完全不调用 flash（白名单是确定性的，不经模型）', async () => {
+  currentSession = new FakeSession('s-1b', cwd, [], 'auto-approve')
+  const { ctx, listeners } = makeCtx({ session: currentSession })
+  let flashCalls = 0
+  const original = ctx.services.llm
+  ctx.services.llm = {
+    stream(options) {
+      flashCalls++
+      return original.stream(options)
+    },
+  }
+  plugin.apply(ctx)
+  // allowRules 默认第一条是 { mode: 'workspace-write' }
+  const outcome = await fire(listeners.get('approval/request').fn, {
+    reason: 'escalate sandbox to workspace-write: 写入工作区文件 demo.txt',
+  })
+  assert.equal(outcome, 'allowed-once')
+  assert.equal(readEvents().at(-1).verdict, 'rule')
+  assert.equal(flashCalls, 0, `命中白名单时不应调用 flash，实际调用 ${flashCalls} 次`)
+})
 await test('非 auto-approve 预设一律交给下游', async () => {
   currentSession = new FakeSession('s-2', cwd, [], 'workspace-write')
   const { ctx, listeners } = makeCtx({ session: currentSession })
@@ -454,6 +474,7 @@ rmSync(DSH_HOME, { recursive: true, force: true })
 
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) process.exit(1)
+
 
 
 

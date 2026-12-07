@@ -16,6 +16,7 @@ FAILED pwsh mode=danger-full-access → 人工
 - **根因**：`callFlash` 硬编码了 `reasoningEffort: 'off'`。不是所有 provider/模型适配器都接受显式档位——`pero/deepseek-flash` 直接抛 `does not support reasoning effort "off"`，两次重试都失败，于是**每一次**审批都走 `flash-failed` → fail-safe 转人工，自动放行从未生效。
 - **修复**：不再传 `reasoningEffort`（`undefined` 时 `resolveReasoningLevel` 直接放行，即「用路由默认」）。DSH 自带的 `auto-review` 同样不传该字段。仍保留 `reasoning-delta` 累积，模型若输出思考文本照样被解析。
 - **测试**：新增「flash 调用不得携带 reasoningEffort」的回归断言（记录实际传给 `llm.stream` 的 options 并检查字段缺失）。
+- \*\*测试\*\*：另加「命中 allowRules 时完全不调用 flash」断言（白名单是确定性判定，不经模型；线上实测同一条 allowlist 下 `verdict=rule` 与 `verdict=flash-safe` 的对照）。
 
 ### 教训
 
@@ -114,3 +115,4 @@ FAILED pwsh mode=danger-full-access → 人工
 ## 0.1.0
 
 - 首个版本：Flash 风险预判自动审批（fail-safe）。
+
