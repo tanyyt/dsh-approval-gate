@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1 — 2026-12-07
+
+### 修复：客户端 half 可能静默不注册任何 UI
+
+- **根因**：客户端插件 `inject` 声明的是 `['timer']`（且代码从未使用 cordis 定时器），而唯一真正依赖的 `slots` 服务却是用 `ctx.get('slots')` 现取的。若本插件在 `ui-renderer` 注册 `slots` 之前被激活，`ctx.get('slots')` 返回 `undefined`，`apply` 直接 `return` —— 提示条、审批视图、设置分区一个都不出现，控制台也没有任何报错。
+- **修复**：`inject` 改为 `['slots']`，让 cordis 等 `slots` 就绪后再 `apply`；读取同时兼容 `ctx.slots` 与 `ctx.get('slots')`。
+- 新增 `test/client.smoke.mjs`：在 Node 里用桩求值浏览器 bundle，校验模块导出形状、`inject` 声明以及三处 slot 的真实注册；`npm test` 一并执行。
+
 ## 0.6.0 — 2026-12-07
 
 ### 修复：DSH 0.2 及以上门禁从不放行

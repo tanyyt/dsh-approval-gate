@@ -940,9 +940,13 @@ window.__ModuleLoader__.load({
     }
 
     const plugin = {
-      inject: ['timer'],
+      // 唯一的 cordis 依赖是 slots（ui-renderer 提供）。必须写进 inject：
+      // 否则本插件可能在 slots 注册之前 apply，`ctx.get('slots')` 拿到 undefined
+      // 后静默 return —— 提示条 / 审批视图 / 设置分区全都不注册，且没有任何报错。
+      // 定时器不走 cordis（用 React 副作用里的浏览器 setInterval），故不再声明 timer。
+      inject: ['slots'],
       async apply(ctx) {
-        const slots = ctx.get('slots')
+        const slots = ctx.slots !== undefined ? ctx.slots : ctx.get('slots')
         if (slots === undefined) return
 
         let styleEl = null
