@@ -873,13 +873,18 @@ export default {
     const llm = ctx.llm
     const permissionPresets = ctx.permissionPresets
     const agentDefaultModel = ctx.get('agentDefaultModel')
+    // webServer 不进 inject（headless profile 没有它，写进 inject 会让整插件不激活）。
+    // 但必须用 ctx.get() 取：cordis 里 webServer 由兄弟插件提供，未声明 inject 时
+    // 「属性访问」ctx.webServer 会直接抛 `cannot get property "webServer" without inject`，
+    // 而 ctx.get() 安全返回 undefined —— v0.6.0 在这里踩过坑，路由全注册失败。
+    const webServer = ctx.get('webServer')
     const PRESET_NAME = 'auto-approve'
 
     // ---- 自动放行事件 API（client 审查界面轮询；按会话过滤 + since 增量） ----
     let offEventsRoute = null
     try {
-      if (ctx.webServer && typeof ctx.webServer.register === 'function') {
-        offEventsRoute = ctx.webServer.register({
+      if (webServer && typeof webServer.register === 'function') {
+        offEventsRoute = webServer.register({
           kind: 'exact',
           path: '/api/auto-approve/events',
           handler: async (req, res) => {
@@ -916,8 +921,8 @@ export default {
     let offRulesRoute = null
     let offSetupRoute = null
     try {
-      if (ctx.webServer && typeof ctx.webServer.register === 'function') {
-        offRulesRoute = ctx.webServer.register({
+      if (webServer && typeof webServer.register === 'function') {
+        offRulesRoute = webServer.register({
           kind: 'exact',
           path: '/api/auto-approve/rules',
           handler: async (req, res) => {
@@ -942,7 +947,7 @@ export default {
             }
           },
         })
-        offSetupRoute = ctx.webServer.register({
+        offSetupRoute = webServer.register({
           kind: 'exact',
           path: '/api/auto-approve/setup',
           handler: async (req, res) => {
@@ -1008,13 +1013,13 @@ export default {
     }
 
     try {
-      if (ctx.webServer && typeof ctx.webServer.register === 'function') {
+      if (webServer && typeof webServer.register === 'function') {
         const send = (res, code, obj) => {
           res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
           res.end(JSON.stringify(obj))
         }
 
-        offDiffRoute = ctx.webServer.register({
+        offDiffRoute = webServer.register({
           kind: 'exact',
           path: '/api/auto-approve/diff',
           handler: async (req, res) => {
@@ -1050,7 +1055,7 @@ export default {
           },
         })
 
-        offRevertRoute = ctx.webServer.register({
+        offRevertRoute = webServer.register({
           kind: 'exact',
           path: '/api/auto-approve/revert',
           handler: async (req, res) => {
@@ -1097,7 +1102,7 @@ export default {
           },
         })
 
-        offSnapStatsRoute = ctx.webServer.register({
+        offSnapStatsRoute = webServer.register({
           kind: 'exact',
           path: '/api/auto-approve/snapshots-stats',
           handler: async (req, res) => {
@@ -1132,7 +1137,7 @@ export default {
           },
         })
 
-        offSnapClearRoute = ctx.webServer.register({
+        offSnapClearRoute = webServer.register({
           kind: 'exact',
           path: '/api/auto-approve/snapshots-clear',
           handler: async (req, res) => {

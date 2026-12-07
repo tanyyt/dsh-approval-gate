@@ -80,9 +80,11 @@ function makeCtx({ session, flashReply = 'SAFE', legacyPresets = false, webServe
       },
     },
     timer: {},
+    webServer,
   }
   const ctx = {
     services,
+    routes: webServer ? webServer.routes : null,
     on(name, fn, opts) {
       listeners.set(name, { fn, opts })
     },
@@ -98,12 +100,22 @@ function makeCtx({ session, flashReply = 'SAFE', legacyPresets = false, webServe
     },
     logger: { warn() {}, info() {}, error() {} },
   }
-  // 真实 cordis 里注入的服务直接挂在 context 上（ctx.llm / ctx.permissionPresets …），
-  // 这里用 getter 镜像 services，保持与生产一致的读取路径。
+  // 忠实复刻 cordis 的 fiber 过滤：*注入*的服务才能用属性访问（ctx.llm / ctx.permissionPresets），
+  // 未注入的服务走属性访问会抛 `cannot get property "X" without inject`；ctx.get() 始终安全。
+  // v0.6.0 正是因为假 ctx 不做这个限制，才漏掉了 ctx.webServer 抛错导致路由全挂的回归。
+  const injected = new Set(plugin.inject || [])
   for (const key of Object.keys(services)) {
-    Object.defineProperty(ctx, key, { get: () => services[key], configurable: true })
+    if (injected.has(key)) {
+      Object.defineProperty(ctx, key, { get: () => services[key], configurable: true })
+    } else {
+      Object.defineProperty(ctx, key, {
+        get() {
+          throw new Error(`cannot get property "${key}" without inject`)
+        },
+        configurable: true,
+      })
+    }
   }
-  Object.defineProperty(ctx, 'webServer', { get: () => webServer, configurable: true })
   return { ctx, listeners }
 }
 
@@ -319,6 +331,31 @@ await test('无 permission 条目时追加完整预设块', async () => {
   for (const preset of ['read-only', 'workspace-write', 'danger-full-access', 'auto-approve']) {
     assert.match(yml, new RegExp('^ {6}' + preset + ':$', 'm'), `缺少预设 ${preset}`)
   }
+})
+
+console.log('\n[6] webServer 路由注册')
+await test('webServer 由兄弟插件提供时 7 条路由全部注册', async () => {
+  currentSession = new FakeSession('s-10', cwd, [], 'auto-approve')
+  const ws = fakeWebServer()
+  const { ctx } = makeCtx({ session: currentSession, webServer: ws })
+  plugin.apply(ctx)
+  const expected = [
+    '/api/auto-approve/events',
+    '/api/auto-approve/rules',
+    '/api/auto-approve/setup',
+    '/api/auto-approve/diff',
+    '/api/auto-approve/revert',
+    '/api/auto-approve/snapshots-stats',
+    '/api/auto-approve/snapshots-clear',
+  ]
+  for (const path of expected) assert.ok(ws.routes.has(path), `路由未注册: ${path}`)
+})
+
+await test('headless（无 webServer）时插件仍激活、审批监听器照常注册、不抛错', async () => {
+  currentSession = new FakeSession('s-11', cwd, [], 'auto-approve')
+  const { ctx, listeners } = makeCtx({ session: currentSession })
+  plugin.apply(ctx)
+  assert.ok(listeners.has('approval/request'), '无 webServer 时 approval/request 监听器仍应注册')
 })
 
 const failed = results.filter((r) => !r.ok)

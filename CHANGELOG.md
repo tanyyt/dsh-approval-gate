@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.2 — 2026-12-07
+
+### 修复：v0.6.0 引入的回归 —— 7 条 webServer 路由全部注册失败
+
+线上日志：
+
+```
+[dsh-approval-gate] 注册事件 API 失败 Error: cannot get property "webServer" without inject
+    at Object.apply (.../src/index.mjs:881:15)
+[dsh-approval-gate] 注册规则/初始化 API 失败 Error: cannot get property "webServer" without inject
+[dsh-approval-gate] 注册 diff/快照 API 失败 Error: cannot get property "webServer" without inject
+```
+
+- **根因**：v0.6.0 为了「headless profile 没有 webServer 也能激活」，把 `webServer` 从 `inject` 里移除了，但代码仍在用**属性访问** `ctx.webServer`。在 cordis 里 `webServer` 由兄弟插件（`webserver` 行）提供，未在 `inject` 声明时属性访问会直接抛 `cannot get property "webServer" without inject`（不是返回 `undefined`）。于是事件 API、规则/初始化 API、diff/撤销/快照 API 三组共 7 条路由全部没注册上——审批视图、提示条、设置页「自动审批」分区因此拿不到数据。
+- **修复**：改为 `const webServer = ctx.get('webServer')`（`ctx.get()` 不受 inject 限制，安全返回 `undefined`），后续复用该常量。既保住「无 webServer 的 profile 仍能激活」，又不再抛错。
+- **测试**：测试桩改为忠实复刻 cordis 的 fiber 过滤——未注入服务的**属性访问抛错**、`ctx.get()` 安全返回。新增「webServer 由兄弟插件提供时 7 条路由全部注册」「headless 下插件仍激活」两个用例；用 0.6.1 源码跑会失败 3 例，修复后 11/11 通过。
+
 ## 0.6.1 — 2026-12-07
 
 ### 修复：客户端 half 可能静默不注册任何 UI
